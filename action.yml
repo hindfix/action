@@ -1,0 +1,209 @@
+name: hindfix
+description: >-
+  Benchmark coding agents on your own repo's bug-fix history with hindfix:
+  mine past fixes, validate them, run agents in Docker and report the scores.
+author: dotcomaki
+branding:
+  icon: check-circle
+  color: gray-dark
+
+inputs:
+  agents:
+    description: >-
+      Agents to run, separated by spaces or commas. oracle and noop are the
+      built-in controls (free, no key). Others, e.g. claude, are defined in the
+      repo's hindfix.toml.
+    default: oracle noop
+  limit:
+    description: Number of valid tasks to run (validation stops once this many are valid).
+    default: "30"
+  hindfix-version:
+    description: hindfix release to install from PyPI (pip install hindfix==<version>).
+    default: "0.1.1"
+  python-version:
+    description: Python that runs hindfix itself (the repo's own Python comes from hindfix.toml, inside Docker).
+    default: "3.12"
+  working-directory:
+    description: Root of the checkout to benchmark; hindfix.toml is read from here.
+    default: "."
+  state:
+    description: >-
+      Where tasks and results persist between runs: branch (an orphan branch in
+      this repo, needs contents: write), artifact (a workflow artifact, needs
+      actions: read) or none.
+    default: branch
+  state-branch:
+    description: "Branch for state: branch."
+    default: hindfix-state
+  describe:
+    description: >-
+      true: rewrite task descriptions as symptom-only bug reports (hindfix
+      describe) before running. Runs Claude Code on the runner and needs
+      ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
+    default: "false"
+  fail-on-controls:
+    description: Fail the step when a control check fails (oracle below 100% or noop above 0%).
+    default: "true"
+  github-token:
+    description: Token for the state branch, the state artifact and GitHub issue lookups.
+    default: ${{ github.token }}
+  artifact-name:
+    description: Name of the uploaded artifact (report, logs, summary.json).
+    default: hindfix-report
+  state-artifact-name:
+    description: "Artifact for state: artifact. Default: <artifact-name>-state."
+    default: ""
+
+outputs:
+  controls-ok:
+    description: '"true" when the control checks passed, "false" when one failed, empty when no report was written.'
+    value: ${{ steps.summary.outputs.controls-ok }}
+  summary-json:
+    description: Path of hindfix's summary.json (report --json), empty when no report was written.
+    value: ${{ steps.summary.outputs.summary-json }}
+  results:
+    description: >-
+      Compact JSON per agent, e.g. {"claude":{"cost_estimated":false,"cost_usd":1.6,"pct":70.0,"resolved":21,"total":30}}.
+    value: ${{ steps.summary.outputs.results }}
+  exit-code:
+    description: hindfix's exit code (0 ok, 3 control check failed, other values an error).
+    value: ${{ steps.run.outputs.exit-code }}
+  state-restored:
+    description: '"true" when earlier state was found and restored.'
+    value: ${{ steps.restore.outputs.restored }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check inputs and checkout
+      id: prep
+      shell: bash
+      env:
+        INPUT_AGENTS: ${{ inputs.agents }}
+        INPUT_LIMIT: ${{ inputs.limit }}
+        INPUT_HINDFIX_VERSION: ${{ inputs.hindfix-version }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_STATE: ${{ inputs.state }}
+        INPUT_STATE_BRANCH: ${{ inputs.state-branch }}
+        INPUT_DESCRIBE: ${{ inputs.describe }}
+        INPUT_FAIL_ON_CONTROLS: ${{ inputs.fail-on-controls }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_STATE_ARTIFACT_NAME: ${{ inputs.state-artifact-name }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/prepare.sh"
+
+    - name: Set up Python for hindfix
+      id: python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        update-environment: false # don't change the Python of the job's later steps
+
+    - name: Install hindfix
+      id: install
+      shell: bash
+      env:
+        HFA_PYTHON: ${{ steps.python.outputs.python-path }}
+        HFA_VERSION: ${{ steps.prep.outputs.hindfix-version }}
+        HFA_WORK: ${{ steps.prep.outputs.work }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
+
+    - name: Install Claude Code for describe
+      if: steps.prep.outputs.describe == 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-claude.sh"
+
+    - name: Restore state
+      id: restore
+      shell: bash
+      env:
+        HFA_STATE: ${{ steps.prep.outputs.state }}
+        HFA_STATE_BRANCH: ${{ steps.prep.outputs.state-branch }}
+        HFA_STATE_DIR: ${{ steps.prep.outputs.state-dir }}
+        HFA_WORK: ${{ steps.prep.outputs.work }}
+        HFA_VENV: ${{ steps.install.outputs.venv }}
+        HFA_STATE_ARTIFACT: ${{ steps.prep.outputs.state-artifact-name }}
+        HFA_TOKEN: ${{ inputs.github-token }}
+        HFA_SERVER_URL: ${{ github.server_url }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/restore-state.sh"
+
+    - name: Run hindfix
+      id: run
+      shell: bash
+      env:
+        HFA_WORKDIR: ${{ steps.prep.outputs.workdir }}
+        HFA_STATE_DIR: ${{ steps.prep.outputs.state-dir }}
+        HFA_VENV: ${{ steps.install.outputs.venv }}
+        HFA_AGENTS: ${{ steps.prep.outputs.agents }}
+        HFA_LIMIT: ${{ steps.prep.outputs.limit }}
+        HFA_DESCRIBE: ${{ steps.prep.outputs.describe }}
+        HFA_INIT_NEEDED: ${{ steps.prep.outputs.init-needed }}
+        HFA_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"
+
+    # The steps below also run when hindfix failed or the job was cancelled
+    # (e.g. timeout-minutes): validation already done is worth keeping.
+    - name: Save state
+      if: always() && steps.restore.outcome == 'success'
+      shell: bash
+      env:
+        HFA_STATE: ${{ steps.prep.outputs.state }}
+        HFA_STATE_BRANCH: ${{ steps.prep.outputs.state-branch }}
+        HFA_STATE_DIR: ${{ steps.prep.outputs.state-dir }}
+        HFA_WORK: ${{ steps.prep.outputs.work }}
+        HFA_VENV: ${{ steps.install.outputs.venv }}
+        HFA_TOKEN: ${{ inputs.github-token }}
+        HFA_SERVER_URL: ${{ github.server_url }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/save-state.sh"
+
+    - name: Upload state artifact
+      if: always() && steps.restore.outcome == 'success' && steps.prep.outputs.state == 'artifact'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.prep.outputs.state-artifact-name }}
+        path: ${{ steps.prep.outputs.work }}/state-out/
+        if-no-files-found: warn
+        retention-days: 90
+        overwrite: true # a later job of the same run supersedes it
+
+    - name: Job summary and outputs
+      id: summary
+      if: always() && steps.restore.outcome == 'success'
+      shell: bash
+      env:
+        HFA_STATE_DIR: ${{ steps.prep.outputs.state-dir }}
+        HFA_VENV: ${{ steps.install.outputs.venv }}
+        HFA_EXIT: ${{ steps.run.outputs.exit-code }}
+        HFA_STATE: ${{ steps.prep.outputs.state }}
+        HFA_STATE_BRANCH: ${{ steps.prep.outputs.state-branch }}
+        HFA_RESTORED: ${{ steps.restore.outputs.restored }}
+        HFA_INIT_NEEDED: ${{ steps.prep.outputs.init-needed }}
+        HFA_ARTIFACT: ${{ steps.prep.outputs.artifact-name }}
+        HFA_STATE_ARTIFACT: ${{ steps.prep.outputs.state-artifact-name }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/summary.sh"
+
+    - name: Upload report and logs
+      if: always() && steps.restore.outcome == 'success'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.prep.outputs.artifact-name }}
+        path: |
+          ${{ steps.prep.outputs.state-dir }}/report.md
+          ${{ steps.prep.outputs.state-dir }}/report.html
+          ${{ steps.prep.outputs.state-dir }}/summary.json
+          ${{ steps.prep.outputs.state-dir }}/hindfix.log
+          ${{ steps.prep.outputs.state-dir }}/hindfix.toml
+          ${{ steps.prep.outputs.state-dir }}/meta.json
+          ${{ steps.prep.outputs.state-dir }}/tasks/
+          ${{ steps.prep.outputs.state-dir }}/runs/
+          ${{ steps.prep.outputs.state-dir }}/validation/
+        if-no-files-found: warn
+
+    - name: Verdict
+      if: always() && steps.run.outcome == 'success'
+      shell: bash
+      env:
+        HFA_EXIT: ${{ steps.run.outputs.exit-code }}
+        HFA_STATE_DIR: ${{ steps.prep.outputs.state-dir }}
+        HFA_FAIL_ON_CONTROLS: ${{ steps.prep.outputs.fail-on-controls }}
+        HFA_ARTIFACT: ${{ steps.prep.outputs.artifact-name }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/verdict.sh"
