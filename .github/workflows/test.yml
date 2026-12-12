@@ -1,0 +1,214 @@
+# Self-test: run this action (uses: ./) against a small public repo.
+# - e2e:      tomlkit, oracle + noop, 3 tasks, no state; checks the outputs.
+# - shallow:  a shallow checkout must fail early with a clear error.
+# - state-*:  (manual, state-tests: true) the branch and artifact state modes,
+#             written by one job and restored by the next. They write the
+#             branch hindfix-selftest-state and delete it afterwards.
+name: test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE", "NOTICE"]
+  workflow_dispatch:
+    inputs:
+      state-tests:
+        description: Also test the branch and artifact state modes (writes and deletes a branch)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./
+        id: hindfix
+        with:
+          working-directory: target
+          agents: oracle noop
+          limit: "3"
+          state: none
+          artifact-name: selftest-e2e
+      - name: Check outputs
+        env:
+          CONTROLS_OK: ${{ steps.hindfix.outputs.controls-ok }}
+          RESULTS: ${{ steps.hindfix.outputs.results }}
+          SUMMARY: ${{ steps.hindfix.outputs.summary-json }}
+          EXIT_CODE: ${{ steps.hindfix.outputs.exit-code }}
+          RESTORED: ${{ steps.hindfix.outputs.state-restored }}
+        run: |
+          set -euo pipefail
+          echo "results: $RESULTS"
+          test "$CONTROLS_OK" = true
+          test "$EXIT_CODE" = 0
+          test "$RESTORED" = false
+          test -f "$SUMMARY"
+          jq -e '.oracle.total >= 1 and .oracle.resolved == .oracle.total and .noop.resolved == 0' <<<"$RESULTS"
+          jq -e '.controls_ok == true' "$SUMMARY"
+
+  shallow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: ./
+        id: hindfix
+        continue-on-error: true
+        with:
+          working-directory: target
+          state: none
+          artifact-name: selftest-shallow
+      - name: The action must have failed
+        env:
+          OUTCOME: ${{ steps.hindfix.outcome }}
+        run: test "$OUTCOME" = failure
+
+  state-branch-write:
+    if: github.event_name == 'workflow_dispatch' && inputs.state-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Start without the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/hindfix-selftest-state" || true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./
+        id: hindfix
+        with:
+          working-directory: target
+          limit: "2"
+          state: branch
+          state-branch: hindfix-selftest-state
+          artifact-name: selftest-branch-1
+      - name: Branch was created
+        env:
+          RESTORED: ${{ steps.hindfix.outputs.state-restored }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RESTORED" = false
+          gh api "repos/$GITHUB_REPOSITORY/contents/meta.json?ref=hindfix-selftest-state" --jq .name
+
+  state-branch-read:
+    needs: state-branch-write
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./
+        id: hindfix
+        with:
+          working-directory: target
+          limit: "2"
+          state: branch
+          state-branch: hindfix-selftest-state
+          artifact-name: selftest-branch-2
+      - name: State was restored
+        env:
+          RESTORED: ${{ steps.hindfix.outputs.state-restored }}
+        run: test "$RESTORED" = true
+      - name: Delete the test branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/hindfix-selftest-state"
+
+  state-artifact-write:
+    if: github.event_name == 'workflow_dispatch' && inputs.state-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./
+        with:
+          working-directory: target
+          limit: "2"
+          state: artifact
+          artifact-name: selftest-artifact # uploads selftest-artifact-state
+
+  state-artifact-read:
+    needs: state-artifact-write
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: python-poetry/tomlkit
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./
+        id: hindfix
+        with:
+          working-directory: target
+          limit: "2"
+          state: artifact
+          artifact-name: selftest-artifact-2
+          state-artifact-name: selftest-artifact-state # written by state-artifact-write
+      - name: State was restored
+        env:
+          RESTORED: ${{ steps.hindfix.outputs.state-restored }}
+        run: test "$RESTORED" = true

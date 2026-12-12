@@ -1,0 +1,55 @@
+# hindfix on a JavaScript/TypeScript repo. Commit a hindfix.toml with your
+# package manager and test runner first, e.g. for pnpm + vitest:
+#
+#   [repo]
+#   language = "javascript"
+#   node = "22"
+#   install = "pnpm install --frozen-lockfile"
+#   test = "pnpm exec vitest run --reporter=junit --outputFile={junit} {files}"
+#
+# Without one, the action runs `hindfix init`, which writes the npm ci + Jest
+# (jest-junit) defaults when package.json exists.
+name: hindfix
+
+on:
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: Agents to run (space separated)
+        default: oracle noop
+      limit:
+        description: Number of valid tasks
+        default: "10"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write # the hindfix-state branch
+
+concurrency:
+  group: hindfix
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: hindfix/action@v1
+        id: hindfix
+        with:
+          agents: ${{ inputs.agents || 'oracle noop' }}
+          limit: ${{ inputs.limit || '10' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }} # only used by the claude agent
+      # Use the outputs in later steps, e.g. print one line per agent:
+      - name: Scores
+        if: always() && steps.hindfix.outputs.results != ''
+        env:
+          RESULTS: ${{ steps.hindfix.outputs.results }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.resolved)/\(.value.total)"'

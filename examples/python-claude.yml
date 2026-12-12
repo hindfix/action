@@ -1,0 +1,42 @@
+# Weekly benchmark of Claude Code on a Python repo's bug-fix history, plus the
+# oracle/noop controls. Copy to .github/workflows/hindfix.yml.
+# Needs the repository secret ANTHROPIC_API_KEY (Settings > Secrets and variables > Actions).
+name: hindfix
+
+on:
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: Agents to run (space separated)
+        default: claude oracle noop
+      limit:
+        description: Number of valid tasks
+        default: "30"
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+# Never pull_request / pull_request_target: this runs the repo's code with a key.
+
+permissions:
+  contents: write # the hindfix-state branch; nothing else
+
+concurrency:
+  group: hindfix # runs share the state branch: one at a time
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # mining needs the full history
+          persist-credentials: false
+      - uses: hindfix/action@v1
+        with:
+          agents: ${{ inputs.agents || 'claude oracle noop' }}
+          limit: ${{ inputs.limit || '30' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # A team's own CI may use its own subscription token instead (see README):
+          # CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

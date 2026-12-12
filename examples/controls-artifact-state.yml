@@ -1,0 +1,33 @@
+# Read-only variant: no write access to the repo. Runs only the free controls
+# (oracle must resolve every task, noop none) to check that the repo's tests
+# work under hindfix, and keeps state in a workflow artifact instead of a branch.
+name: hindfix controls
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+  actions: read # find and download the previous run's state artifact
+
+concurrency:
+  group: hindfix-controls
+  cancel-in-progress: false
+
+jobs:
+  controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: hindfix/action@v1
+        with:
+          agents: oracle noop
+          limit: "20"
+          state: artifact # artifact "hindfix-report-state", kept 90 days
+          fail-on-controls: true # red run when the harness is broken
